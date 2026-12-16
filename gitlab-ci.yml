@@ -1,0 +1,89 @@
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push"'
+      when: never
+    - when: on_success
+
+stages:
+  - sign
+  - verify
+
+variables:
+  REGISTRY: 
+  COSIGN_TOOLS_IMAGE: ${REGISTRY}/tools/cosign-tools:v3.1.6
+
+.resolve-target: &resolve-target |
+  IMAGE_REPO="${IMAGE%%@*}"
+  case "${IMAGE_REPO##*/}" in
+    *:*) IMAGE_REPO="${IMAGE_REPO%:*}" ;;
+  esac
+  if [ -n "${DIGEST}" ]; then
+    RESOLVED="${DIGEST}"
+  elif command -v crane >/dev/null 2>&1; then
+    RESOLVED="$(crane digest "${IMAGE}")"
+  else
+    RESOLVED="$(cosign triangulate "${IMAGE}" 2>/dev/null \
+      | sed -E 's/.*sha256-([0-9a-f]{64})\.sig.*/sha256:\1/')"
+  fi
+  case "${RESOLVED}" in
+    sha256:*) TARGET="${IMAGE_REPO}@${RESOLVED}" ;;
+    *)        TARGET="${IMAGE}" ;;
+  esac
+
+sign:image:
+  stage: sign
+  image:
+    name: ${COSIGN_TOOLS_IMAGE}
+    entrypoint: [""]
+  rules:
+    - if: '$VERIFY_ONLY'
+      when: never
+    - if: '$IMAGE'
+    - when: never
+  before_script:
+    - export COSIGN_PASSWORD="${COSIGN_PASSWORD}"
+    - export SSL_CERT_FILE="${CA_BUNDLE}"
+    - base64 -d "${COSIGN_PRIVATE_KEY_B64}" > /tmp/cosign.key
+  script:
+    - |
+      cosign login "${REGISTRY}" \
+        -u "${REGISTRY_USER}" \
+        -p "${REGISTRY_PASSWORD}"
+    - *resolve-target
+    - 'echo "Signing: ${TARGET}"'
+    - |
+      cosign sign \
+        --key /tmp/cosign.key \
+        --use-signing-config=false \
+        --new-bundle-format=false \
+        --tlog-upload=false \
+        -y "${TARGET}"
+  after_script:
+    - rm -f ~/.docker/config.json /tmp/cosign.key
+
+verify:image:
+  stage: verify
+  image:
+    name: ${COSIGN_TOOLS_IMAGE}
+    entrypoint: [""]
+  rules:
+    - if: '$IMAGE'
+    - when: never
+  before_script:
+    - export SSL_CERT_FILE="${CA_BUNDLE}"
+    - base64 -d "${COSIGN_PUBLIC_KEY_B64}" > /tmp/cosign.pub
+  script:
+    - |
+      cosign login "${REGISTRY}" \
+        -u "${REGISTRY_USER}" \
+        -p "${REGISTRY_PASSWORD}"
+    - *resolve-target
+    - 'echo "Verifying: ${TARGET}"'
+    - |
+      cosign verify \
+        --key /tmp/cosign.pub \
+        --insecure-ignore-tlog \
+        "${TARGET}"
+    - cosign tree "${TARGET}"
+  after_script:
+    - rm -f ~/.docker/config.json /tmp/cosign.pub
